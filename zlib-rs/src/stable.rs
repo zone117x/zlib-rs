@@ -1,7 +1,7 @@
 use core::{ffi::c_uint, mem::MaybeUninit};
 
 use crate::deflate::DeflateConfig;
-use crate::inflate::InflateConfig;
+use crate::inflate::{InflateConfig, InflateStream};
 use crate::ReturnCode;
 pub use crate::{DeflateFlush, InflateFlush};
 
@@ -84,9 +84,9 @@ unsafe impl Send for Inflate {}
 unsafe impl Sync for Inflate {}
 
 impl Inflate {
-    fn stream(&mut self) -> &mut crate::inflate::InflateStream<'static> {
+    fn stream(&mut self) -> &mut InflateStream<'static> {
         // SAFETY: `Inflate::new` initialized `self.inner` with `inflate::init`.
-        unsafe { crate::inflate::InflateStream::from_stream_mut(&mut self.inner) }.unwrap()
+        unsafe { InflateStream::from_stream_mut(&mut self.inner) }.unwrap()
     }
 
     /// The amount of bytes consumed from the input so far.
@@ -229,6 +229,42 @@ impl Inflate {
             ReturnCode::StreamError => Err(InflateError::StreamError),
             ReturnCode::DataError => Err(InflateError::DataError),
             other => unreachable!("set_dictionary does not return {other:?}"),
+        }
+    }
+
+    /// A copy of the decompressor at its current point, like `inflateCopy` in the C API:
+    /// both continue independently from here. This is what random access into a
+    /// deflate stream is built on: copies saved while the stream is read through, and
+    /// decoding resumed later from the nearest one below the wanted position.
+    ///
+    /// Fails with [`InflateError::MemError`] when the state cannot be allocated.
+    pub fn try_clone(&self) -> Result<Self, InflateError> {
+        // SAFETY: `Inflate::new` initialized `self.inner` with `inflate::init`.
+        let source = unsafe { InflateStream::from_stream_ref(&self.inner) }
+            .ok_or(InflateError::StreamError)?;
+
+        let mut inner = MaybeUninit::<crate::c_api::z_stream>::uninit();
+
+        // SAFETY: `source` is a valid, initialized stream, and an `InflateStream` has the same
+        // layout as a `z_stream`. On success `copy` gives `inner` a state allocation of its own.
+        // On failure `inner` is never read.
+        let ret = unsafe {
+            let dest = inner
+                .as_mut_ptr()
+                .cast::<MaybeUninit<InflateStream<'static>>>();
+            crate::inflate::copy(&mut *dest, source)
+        };
+
+        match ret {
+            ReturnCode::Ok => Ok(Self {
+                // SAFETY: `copy` returned `Ok`, so `inner` is initialized.
+                inner: unsafe { inner.assume_init() },
+                total_in: self.total_in,
+                total_out: self.total_out,
+            }),
+            ReturnCode::MemError => Err(InflateError::MemError),
+            ReturnCode::StreamError => Err(InflateError::StreamError),
+            other => unreachable!("copy does not return {other:?}"),
         }
     }
 }
@@ -650,5 +686,55 @@ mod test {
         let mut d = Deflate::new(1, true, 15);
         d.compress(&input, &mut out, DeflateFlush::NoFlush).unwrap();
         assert_eq!(d.set_level(9), Ok(Status::BufError));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "hello" as one stored, final deflate block.
+    const HELLO: &[u8] = &[0x01, 0x05, 0x00, 0xfa, 0xff, b'h', b'e', b'l', b'l', b'o'];
+
+    #[test]
+    fn inflate_try_clone_continues_from_the_same_point() {
+        let mut inflate = Inflate::new(false, 15);
+        let mut out = [0u8; 16];
+        // The block header and the first two bytes of data.
+        assert_eq!(
+            inflate.decompress(&HELLO[..7], &mut out, InflateFlush::NoFlush),
+            Ok(Status::Ok)
+        );
+        assert_eq!(inflate.total_out(), 2);
+        assert_eq!(&out[..2], b"he");
+
+        let mut copy = inflate.try_clone().unwrap();
+        assert_eq!(copy.total_in(), inflate.total_in());
+        assert_eq!(copy.total_out(), 2);
+
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        assert_eq!(
+            inflate.decompress(&HELLO[7..], &mut a, InflateFlush::Finish),
+            Ok(Status::StreamEnd)
+        );
+        assert_eq!(
+            copy.decompress(&HELLO[7..], &mut b, InflateFlush::Finish),
+            Ok(Status::StreamEnd)
+        );
+        assert_eq!(&a[..3], b"llo");
+        assert_eq!(&b[..3], b"llo");
+    }
+
+    #[test]
+    fn inflate_try_clone_works_before_the_first_call() {
+        let fresh = Inflate::new(false, 15);
+        let mut copy = fresh.try_clone().unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(
+            copy.decompress(HELLO, &mut out, InflateFlush::Finish),
+            Ok(Status::StreamEnd)
+        );
+        assert_eq!(&out[..5], b"hello");
     }
 }
